@@ -209,3 +209,19 @@ async def test_generate_real_token_still_authenticates_in_production(monkeypatch
             headers={"X-Gateway-Token": "a-real-strong-random-token"},
         )
     assert resp.status_code == 200
+
+
+async def test_lifespan_drains_pool_on_shutdown(monkeypatch):
+    """Shutdown must flush the engine pool's fire-and-forget durable-state writes."""
+    drained = {"called": False}
+
+    async def fake_drain():
+        drained["called"] = True
+
+    # Patch the model_pool the lifespan references
+    monkeypatch.setattr(app_module.model_pool, "drain_background_persists", fake_drain)
+
+    async with app_module.lifespan(app_module.app):
+        pass
+
+    assert drained["called"], "lifespan shutdown must await model_pool.drain_background_persists()"
