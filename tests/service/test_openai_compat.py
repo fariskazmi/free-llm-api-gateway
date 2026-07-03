@@ -60,7 +60,8 @@ def _pass_auth(monkeypatch, *, bucket=None):
 
 
 def _stub_generation(monkeypatch, *, result, provider="gemini", model="gemini-2.5-flash",
-                     prompt_hash="abc123def4567890", schema_name=None):
+                     prompt_hash="abc123def4567890", schema_name=None,
+                     duration_ms=12.0, fallback_rank=None, credential_id=None):
     """Install a capturing ``generate_with_metadata`` stub; return the captured dict."""
     captured: dict = {}
     generation = contract.ModelGeneration(
@@ -71,7 +72,9 @@ def _stub_generation(monkeypatch, *, result, provider="gemini", model="gemini-2.
         prompt_hash=prompt_hash,
         schema_name=schema_name,
         feature_name="openai_compat",
-        duration_ms=12.0,
+        duration_ms=duration_ms,
+        fallback_rank=fallback_rank,
+        credential_id=credential_id,
     )
 
     async def _gen(**kwargs):
@@ -160,11 +163,12 @@ async def test_json_schema_response_format_content_is_json_string(monkeypatch):
     content = resp.json()["choices"][0]["message"]["content"]
     assert content == json.dumps(parsed)
     assert json.loads(content) == parsed
-    # Server-side shim ladder: schema_name + json_schema flow through (no mode flag).
+    # Server-side shim ladder: schema_name + json_schema flow through, and (A1)
+    # the endpoint now REQUESTS native json_schema mode rather than dropping to None.
     shim = captured["response_schema"]
     assert shim.__name__ == "Weather"
     assert shim.model_json_schema() == schema
-    assert captured["structured_output_mode"] is None
+    assert captured["structured_output_mode"] == "json_schema"
 
 
 async def test_json_object_response_format_sets_structured_mode(monkeypatch):
@@ -706,3 +710,151 @@ async def test_stream_empty_content_stops_cleanly(monkeypatch):
     # Reassembled content is empty.
     reassembled = "".join(c["choices"][0]["delta"].get("content", "") for c in chunks)
     assert reassembled == ""
+
+
+# ── Routing / latency / credential metadata headers (A3) ─────────────────────────
+#
+# Both the non-stream and fake-stream success paths surface the same
+# ``X-LLM-Gateway-*`` headers off the WireGeneration outcome so a stock openai
+# client can read the gateway's routing metadata off standard response headers.
+
+
+async def test_metadata_headers_present_non_stream(monkeypatch):
+    _pass_auth(monkeypatch)
+    _stub_generation(
+        monkeypatch, result="Hi!", provider="groq", model="llama-3.3-70b-versatile",
+        duration_ms=123.4, fallback_rank=2, credential_id="cred-abc",
+    )
+
+    async with _client() as client:
+        resp = await client.post(
+            "/v1/chat/completions",
+            headers=_AUTH_HEADERS,
+            json={"messages": [{"role": "user", "content": "hi"}]},
+        )
+
+    assert resp.status_code == 200
+    assert resp.headers["X-LLM-Gateway-Provider"] == "groq"
+    assert resp.headers["X-LLM-Gateway-Model"] == "llama-3.3-70b-versatile"
+    assert resp.headers["X-LLM-Gateway-Fallback-Rank"] == "2"
+    assert resp.headers["X-LLM-Gateway-Duration-Ms"] == "123"  # round(123.4)
+    assert resp.headers["X-LLM-Gateway-Credential"] == "cred-abc"
+
+
+async def test_metadata_headers_present_stream(monkeypatch):
+    _pass_auth(monkeypatch)
+    _stub_generation(
+        monkeypatch, result="Hi!", provider="groq", model="llama-3.3-70b-versatile",
+        duration_ms=123.4, fallback_rank=2, credential_id="cred-abc",
+    )
+
+    async with _client() as client:
+        resp = await client.post(
+            "/v1/chat/completions",
+            headers=_AUTH_HEADERS,
+            json={"messages": [{"role": "user", "content": "hi"}], "stream": True},
+        )
+
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/event-stream")
+    # Same metadata headers as the non-stream path (set via StreamingResponse headers=).
+    assert resp.headers["X-LLM-Gateway-Provider"] == "groq"
+    assert resp.headers["X-LLM-Gateway-Model"] == "llama-3.3-70b-versatile"
+    assert resp.headers["X-LLM-Gateway-Fallback-Rank"] == "2"
+    assert resp.headers["X-LLM-Gateway-Duration-Ms"] == "123"
+    assert resp.headers["X-LLM-Gateway-Credential"] == "cred-abc"
+
+
+async def test_metadata_credential_and_rank_headers_absent_when_none(monkeypatch):
+    # credential_id=None and fallback_rank=None -> those headers are OMITTED
+    # entirely (never sent empty); Provider/Model/Duration stay present.
+    _pass_auth(monkeypatch)
+    _stub_generation(
+        monkeypatch, result="Hi!", duration_ms=50.0, fallback_rank=None, credential_id=None,
+    )
+
+    async with _client() as client:
+        resp = await client.post(
+            "/v1/chat/completions",
+            headers=_AUTH_HEADERS,
+            json={"messages": [{"role": "user", "content": "hi"}]},
+        )
+
+    assert resp.status_code == 200
+    assert "x-llm-gateway-credential" not in resp.headers
+    assert "x-llm-gateway-fallback-rank" not in resp.headers
+    assert resp.headers["X-LLM-Gateway-Duration-Ms"] == "50"
+    assert resp.headers["X-LLM-Gateway-Provider"] == "gemini"
+
+
+# ── Consumer-auth can-generate (POST /v1/chat/can-generate) ──────────────────────
+#
+# Distinct from the shared-secret /v1/can-generate on the native surface: same
+# body + same model_pool.can_generate call, gated by the P2.1 ConsumerAuth bearer
+# key so a stock openai-client consumer can pre-flight routability.
+
+
+def _stub_can_generate(monkeypatch, *, result=True):
+    """Install a capturing ``can_generate`` stub; return the captured kwargs dict."""
+    captured: dict = {}
+
+    async def _can(**kwargs):
+        captured.update(kwargs)
+        return result
+
+    monkeypatch.setattr(model_pool, "can_generate", _can)
+    return captured
+
+
+async def test_can_generate_consumer_auth_true(monkeypatch):
+    _pass_auth(monkeypatch)
+    captured = _stub_can_generate(monkeypatch, result=True)
+
+    async with _client() as client:
+        resp = await client.post(
+            "/v1/chat/can-generate",
+            headers=_AUTH_HEADERS,
+            json={"routing_profile": "narrative_quality"},
+        )
+
+    assert resp.status_code == 200
+    assert resp.json() == {"can_generate": True}
+    # routing_profile flows through; unset capability sets normalize to None.
+    assert captured["routing_profile"] == "narrative_quality"
+    assert captured["required_capabilities"] is None
+    assert captured["preferred_capabilities"] is None
+
+
+async def test_can_generate_consumer_auth_capabilities_to_sets_false(monkeypatch):
+    _pass_auth(monkeypatch)
+    captured = _stub_can_generate(monkeypatch, result=False)
+
+    async with _client() as client:
+        resp = await client.post(
+            "/v1/chat/can-generate",
+            headers=_AUTH_HEADERS,
+            json={
+                "required_capabilities": ["json_prompt"],
+                "preferred_capabilities": ["json_schema", "json_object"],
+            },
+        )
+
+    assert resp.status_code == 200
+    assert resp.json() == {"can_generate": False}
+    # Lists coerce to sets for the pool call.
+    assert captured["required_capabilities"] == {"json_prompt"}
+    assert captured["preferred_capabilities"] == {"json_schema", "json_object"}
+    assert captured["routing_profile"] is None
+
+
+async def test_can_generate_missing_bearer_returns_401(monkeypatch):
+    _pass_auth(monkeypatch)  # stubs irrelevant: no Authorization header is sent
+    _stub_can_generate(monkeypatch)
+
+    async with _client() as client:
+        resp = await client.post(
+            "/v1/chat/can-generate",
+            json={"routing_profile": "narrative_quality"},
+        )
+
+    assert resp.status_code == 401

@@ -12,11 +12,17 @@ Pydantic class is rehydrated client-side and the engine's full validate → salv
 → mode-ladder runs against the REAL class. This OpenAI-compat path is a
 deliberate second-class shim:
 
-* **Structural salvage only.** A ``response_format=json_schema`` request is mapped
-  to a server-side :class:`WireSchemaShim` whose validation is *presence of
-  required top-level keys + JSON-parseable* — it does NOT run the caller's field
-  types, nested-object validation, or custom validators. There is no client class
-  to hydrate against.
+* **Requests native ``json_schema`` mode; structural salvage only.** A
+  ``response_format=json_schema`` request REQUESTS the engine's native
+  ``json_schema`` mode (``structured_output_mode="json_schema"``) so the engine
+  attempts schema-native decoding first; the server then GUARANTEES schema-SHAPED
+  JSON via the salvage ladder. But server-side validation is still only *presence
+  of required top-level keys + JSON-parseable* against a :class:`WireSchemaShim` —
+  it does NOT run the caller's field types, nested-object validation, or custom
+  validators. Authoritative type/validator enforcement remains the CLIENT's job:
+  the consumer hydrates its own Pydantic class from the returned JSON string
+  (the documented second-class boundary, unchanged — there is no client class to
+  hydrate against server-side).
 * **No validator salvage / never raises ``OutputValidationError`` to the caller.**
   On success the engine's parsed ``dict`` is emitted verbatim as a JSON *string*
   in ``choices[0].message.content`` (``json.dumps(parsed)``). The endpoint never
@@ -55,7 +61,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict
 
 from llm_gateway._host import get_logger
-from llm_gateway.engine.model_pool_facade import ROUTING_PROFILE_DEFAULTS
+from llm_gateway.engine.model_pool_facade import ROUTING_PROFILE_DEFAULTS, model_pool
 from llm_gateway.service.consumers import Consumer, ConsumerAuth
 from llm_gateway.service.handler import serve_generate
 from llm_gateway.wire import GenerateRequest, WireError, WireGeneration
@@ -114,6 +120,20 @@ class ChatCompletionRequest(BaseModel):
     stream: bool = False
 
 
+class CanGenerateRequest(BaseModel):
+    """Body for the consumer-auth ``POST /v1/chat/can-generate`` pre-flight probe.
+
+    All fields optional: ``{}`` asks "can the pool serve ANY generation right
+    now?". ``extra="ignore"`` drops unknown knobs for forward-compat.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    required_capabilities: list[str] | None = None
+    preferred_capabilities: list[str] | None = None
+    routing_profile: str | None = None
+
+
 # ── Mapping helpers ──────────────────────────────────────────────────────────────
 
 
@@ -152,7 +172,10 @@ def _map_response_format(rf: dict[str, Any] | None) -> tuple[str | None, dict[st
 
     * ``{"type": "json_object"}`` → ``("json_object", None, None)`` (mode only).
     * ``{"type": "json_schema", "json_schema": {"name", "schema"}}`` →
-      ``(None, schema, name)`` (server-side shim ladder; no mode flag).
+      ``("json_schema", schema, name)`` — REQUESTS native ``json_schema`` mode so
+      the engine attempts schema-native decoding first; the server-side shim
+      ladder then guarantees schema-SHAPED JSON. Authoritative type/validator
+      enforcement is the CLIENT's job (it hydrates its own class).
     * absent / ``{"type": "text"}`` → all-``None``.
     """
     if not rf:
@@ -171,7 +194,7 @@ def _map_response_format(rf: dict[str, Any] | None) -> tuple[str | None, dict[st
                 detail="response_format.json_schema.schema (object) is required",
             )
         name = js.get("name")
-        return None, schema, name if isinstance(name, str) else None
+        return "json_schema", schema, name if isinstance(name, str) else None
     if rf_type in (None, "text"):
         return None, None, None
     raise HTTPException(status_code=400, detail=f"unsupported response_format type: {rf_type!r}")
@@ -349,6 +372,31 @@ def _error_envelope(outcome: WireError, response: Response) -> dict[str, Any]:
     return {"error": {"type": err_type, "code": code, "message": outcome.message}}
 
 
+def _metadata_headers(outcome: WireGeneration) -> dict[str, str]:
+    """Build the ``X-LLM-Gateway-*`` routing / latency / credential response headers.
+
+    Emitted identically on the non-streaming and fake-streaming success paths so
+    a stock ``openai``-client consumer can read the gateway's differentiated
+    routing metadata off standard response headers (stock SDKs ignore them):
+
+    * ``Provider`` / ``Model`` — always present (which provider+model served).
+    * ``Duration-Ms`` — always present: end-to-end latency, rounded to an int ms.
+    * ``Fallback-Rank`` — the 0-based fallback position; OMITTED when ``None``.
+    * ``Credential`` — the serving credential id; OMITTED entirely when ``None``
+      (never sent empty).
+    """
+    headers = {
+        "X-LLM-Gateway-Provider": outcome.provider,
+        "X-LLM-Gateway-Model": outcome.model,
+        "X-LLM-Gateway-Duration-Ms": str(round(outcome.duration_ms)),
+    }
+    if outcome.fallback_rank is not None:
+        headers["X-LLM-Gateway-Fallback-Rank"] = str(outcome.fallback_rank)
+    if outcome.credential_id is not None:
+        headers["X-LLM-Gateway-Credential"] = outcome.credential_id
+    return headers
+
+
 # ── Route ────────────────────────────────────────────────────────────────────────
 
 
@@ -391,12 +439,39 @@ async def chat_completions(
         return StreamingResponse(
             _stream_chat_completion(outcome),
             media_type="text/event-stream",
-            headers={
-                "X-LLM-Gateway-Provider": outcome.provider,
-                "X-LLM-Gateway-Model": outcome.model,
-            },
+            headers=_metadata_headers(outcome),
         )
 
-    response.headers["X-LLM-Gateway-Provider"] = outcome.provider
-    response.headers["X-LLM-Gateway-Model"] = outcome.model
+    for header, value in _metadata_headers(outcome).items():
+        response.headers[header] = value
     return _to_openai_response(outcome, gen_request)
+
+
+@router.post("/v1/chat/can-generate")
+async def can_generate(
+    body: CanGenerateRequest,
+    consumer: Consumer = Depends(consumer_auth),
+) -> dict[str, bool]:
+    """Consumer-auth routability pre-flight for the OpenAI-compatible surface.
+
+    Gated by the SAME :class:`ConsumerAuth` bearer key as
+    ``/v1/chat/completions`` so a stock ``openai``-client consumer (e.g. the mgp
+    adapter) can probe "can the pool serve this right now?" before spending a
+    generation. Returns ``{"can_generate": bool}``.
+
+    Deliberately NOT at ``/v1/can-generate``: that path is the shared-secret
+    (``X-Gateway-Token``) native-surface probe (``service.app``) that the native
+    :class:`~llm_gateway.client.transports.HTTPTransport` already calls. Because
+    the openai-compat router is mounted first, a ``/v1/can-generate`` here would
+    shadow it and force the native transport (which sends no consumer bearer) to
+    a fail-closed ``False``. Same body + same ``model_pool.can_generate`` call,
+    different auth gate — this one rides the per-consumer bearer key. ``consumer``
+    is unused beyond the auth gate (the probe is tenant-agnostic).
+    """
+    return {
+        "can_generate": await model_pool.can_generate(
+            required_capabilities=set(body.required_capabilities or []) or None,
+            preferred_capabilities=set(body.preferred_capabilities or []) or None,
+            routing_profile=body.routing_profile,
+        )
+    }
