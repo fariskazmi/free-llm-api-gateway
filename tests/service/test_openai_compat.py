@@ -163,12 +163,19 @@ async def test_json_schema_response_format_content_is_json_string(monkeypatch):
     content = resp.json()["choices"][0]["message"]["content"]
     assert content == json.dumps(parsed)
     assert json.loads(content) == parsed
-    # Server-side shim ladder: schema_name + json_schema flow through, and (A1)
-    # the endpoint now REQUESTS native json_schema mode rather than dropping to None.
+    # G4 critical-finding fix: the schema (schema_name + json_schema) still flows
+    # through into GenerateRequest -- that's the real enforcement path (the shim
+    # mode-ladder guarantees schema-SHAPED JSON; the consumer hydrates its own
+    # Pydantic class for authoritative validation) -- but structured_output_mode
+    # is NOT forced. Forcing it made the engine's _structured_modes_for_record
+    # short-circuit to a single mode regardless of a candidate's declared
+    # capability, burning the fallback walk on json_prompt-only free-tier
+    # providers. Leaving it None lets the engine pick the best mode PER CANDIDATE
+    # and degrade gracefully down the salvage ladder.
     shim = captured["response_schema"]
     assert shim.__name__ == "Weather"
     assert shim.model_json_schema() == schema
-    assert captured["structured_output_mode"] == "json_schema"
+    assert captured["structured_output_mode"] is None
 
 
 async def test_json_object_response_format_sets_structured_mode(monkeypatch):

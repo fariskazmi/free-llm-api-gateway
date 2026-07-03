@@ -12,17 +12,24 @@ Pydantic class is rehydrated client-side and the engine's full validate → salv
 → mode-ladder runs against the REAL class. This OpenAI-compat path is a
 deliberate second-class shim:
 
-* **Requests native ``json_schema`` mode; structural salvage only.** A
-  ``response_format=json_schema`` request REQUESTS the engine's native
-  ``json_schema`` mode (``structured_output_mode="json_schema"``) so the engine
-  attempts schema-native decoding first; the server then GUARANTEES schema-SHAPED
-  JSON via the salvage ladder. But server-side validation is still only *presence
-  of required top-level keys + JSON-parseable* against a :class:`WireSchemaShim` —
-  it does NOT run the caller's field types, nested-object validation, or custom
-  validators. Authoritative type/validator enforcement remains the CLIENT's job:
-  the consumer hydrates its own Pydantic class from the returned JSON string
-  (the documented second-class boundary, unchanged — there is no client class to
-  hydrate against server-side).
+* **Structural salvage only — the engine picks the mode per candidate.** A
+  ``response_format=json_schema`` request passes the schema through to the engine
+  (``schema_name`` + ``json_schema`` on :class:`GenerateRequest`) WITHOUT forcing
+  ``structured_output_mode``. ``generate_with_metadata`` then selects the best
+  structured-output mode PER CANDIDATE off that candidate's own declared
+  capability — native ``json_schema`` when the model supports it, else the
+  salvage ladder degrades through ``json_object`` down to ``json_prompt`` — so a
+  request never hard-forces a mode a candidate hasn't declared (this matters on a
+  free-tier pool where most models are ``json_prompt``-only: forcing the mode
+  would burn the fallback walk on incapable candidates instead of degrading).
+  Whichever mode is selected, the salvage ladder still GUARANTEES schema-SHAPED
+  JSON via a server-side :class:`WireSchemaShim` whose validation is *presence of
+  required top-level keys + JSON-parseable* — it does NOT run the caller's field
+  types, nested-object validation, or custom validators. Authoritative
+  type/validator enforcement remains the CLIENT's job: the consumer hydrates its
+  own Pydantic class from the returned JSON string (the documented second-class
+  boundary, unchanged — there is no client class to hydrate against
+  server-side).
 * **No validator salvage / never raises ``OutputValidationError`` to the caller.**
   On success the engine's parsed ``dict`` is emitted verbatim as a JSON *string*
   in ``choices[0].message.content`` (``json.dumps(parsed)``). The endpoint never
@@ -170,12 +177,18 @@ def _map_messages(messages: list[ChatMessage]) -> tuple[str, str | None]:
 def _map_response_format(rf: dict[str, Any] | None) -> tuple[str | None, dict[str, Any] | None, str | None]:
     """Map ``response_format`` → ``(structured_output_mode, json_schema, schema_name)``.
 
-    * ``{"type": "json_object"}`` → ``("json_object", None, None)`` (mode only).
+    * ``{"type": "json_object"}`` → ``("json_object", None, None)`` (mode only —
+      ``json_object`` is a safe forced mode every JSON-capable model accepts).
     * ``{"type": "json_schema", "json_schema": {"name", "schema"}}`` →
-      ``("json_schema", schema, name)`` — REQUESTS native ``json_schema`` mode so
-      the engine attempts schema-native decoding first; the server-side shim
-      ladder then guarantees schema-SHAPED JSON. Authoritative type/validator
-      enforcement is the CLIENT's job (it hydrates its own class).
+      ``(None, schema, name)`` — the schema is passed through to the engine
+      WITHOUT forcing a mode, so ``generate_with_metadata`` selects the best
+      structured-output mode PER CANDIDATE off that candidate's own declared
+      capability (native ``json_schema`` when supported, else the salvage ladder
+      degrades through ``json_object`` down to ``json_prompt``) instead of
+      hard-forcing ``json_schema`` on every candidate regardless of capability.
+      The salvage ladder still guarantees schema-SHAPED JSON; authoritative
+      type/validator enforcement is the CLIENT's job (it hydrates its own
+      class).
     * absent / ``{"type": "text"}`` → all-``None``.
     """
     if not rf:
@@ -194,7 +207,7 @@ def _map_response_format(rf: dict[str, Any] | None) -> tuple[str | None, dict[st
                 detail="response_format.json_schema.schema (object) is required",
             )
         name = js.get("name")
-        return "json_schema", schema, name if isinstance(name, str) else None
+        return None, schema, name if isinstance(name, str) else None
     if rf_type in (None, "text"):
         return None, None, None
     raise HTTPException(status_code=400, detail=f"unsupported response_format type: {rf_type!r}")

@@ -79,3 +79,43 @@ def install_single_candidate(pool, provider: str) -> str:
     record = build_certified_record(provider=provider, model_id=model_id)
     pool.set_dynamic_records(provider, [record])
     return model_id
+
+
+def build_json_prompt_only_record(*, provider: str, model_id: str) -> ProviderModelRecord:
+    """Same routable certified/free record as :func:`build_certified_record`, but
+    capability-restricted to ``{"text", "json_prompt"}`` with NO native
+    ``json_object``/``json_schema`` support declared.
+
+    Used to characterize the G4 critical-finding fix: a schema-backed request
+    that does NOT force ``structured_output_mode`` must still resolve against a
+    candidate that only declares the ``json_prompt`` salvage capability (the
+    common shape on a free-tier pool) rather than hard-forcing a mode the
+    candidate never claimed and exhausting the fallback walk.
+    """
+    now = time.time()
+    return ProviderModelRecord(
+        provider=provider,
+        model_id=model_id,
+        display_name=model_id,
+        capabilities={"text", "json_prompt"},
+        context_window=128000,
+        free_status=FreeStatus.EXPLICIT_FREE,
+        free_reason="golden fixture: json_prompt-only certified record",
+        source="api",
+        last_seen_at=now,
+        native_response_formats=set(),
+        availability_status=AvailabilityStatus.AVAILABLE,
+        certification_status=CertificationStatus.CERTIFIED,
+        certified_at=now,
+        last_success_at=now,
+    )
+
+
+def install_json_prompt_only_candidate(pool, provider: str) -> str:
+    """Like :func:`install_single_candidate`, but the sole candidate is
+    capability-restricted to ``json_prompt`` only (see
+    :func:`build_json_prompt_only_record`)."""
+    model_id = MODEL_FOR_PROVIDER[provider]
+    record = build_json_prompt_only_record(provider=provider, model_id=model_id)
+    pool.set_dynamic_records(provider, [record])
+    return model_id
