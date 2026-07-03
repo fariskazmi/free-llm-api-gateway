@@ -1,0 +1,60 @@
+[project]
+name = "free-llm-api-gateway"
+version = "0.1.0"
+description = "Self-hosted multi-provider free-tier LLM gateway with an OpenAI-compatible API."
+requires-python = ">=3.12"
+dependencies = [
+    # Web framework / service surface
+    "fastapi==0.136.1",
+    "uvicorn[standard]==0.46.0",
+    # Config
+    "pydantic==2.13.4",
+    "pydantic-settings==2.14.1",
+    # Redis (admission control + coordination)
+    "redis[hiredis]==6.4.0",
+    # Database + migrations (durable provider/metric/consumer state)
+    "sqlalchemy[asyncio]==2.0.49",
+    "alembic==1.18.4",
+    "asyncpg==0.31.0",
+    "aiosqlite==0.22.1",
+    # HTTP client (provider I/O)
+    "httpx==0.28.1",
+    # Gemini native dialect provider
+    "google-genai==2.2.0",
+    # Observability
+    "prometheus-client==0.25.0",
+    "structlog==25.5.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest==9.0.3",
+    "pytest-asyncio==1.3.0",
+    "ruff>=0.8.0",
+]
+
+[build-system]
+requires = ["setuptools>=75.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["llm_gateway*"]
+
+[tool.setuptools.package-data]
+llm_gateway = ["py.typed"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+markers = [
+    "postgres: PostgreSQL-backed integration tests that require DATABASE_URL or POSTGRES_TEST_DATABASE_URL",
+    "redis: requires a real Redis (REDIS_TEST_URL)",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+ignore = ["E402", "E701"]
