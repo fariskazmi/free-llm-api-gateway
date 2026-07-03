@@ -31,6 +31,12 @@ dev = [
     "pytest==9.0.3",
     "pytest-asyncio==1.3.0",
     "ruff>=0.8.0",
+    # Test-only: tests/service/test_openai_client_compat.py drives the gateway
+    # with the OFFICIAL openai SDK (the "2nd consumer works" acceptance for the
+    # whole extraction). Deliberately NOT a runtime dependency of llm_gateway
+    # itself -- only external SDK *callers* need it -- and left unpinned since
+    # the compat test targets the wire contract, not a specific SDK release.
+    "openai",
 ]
 
 [build-system]

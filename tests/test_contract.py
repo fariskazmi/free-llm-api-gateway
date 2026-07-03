@@ -17,19 +17,6 @@ def test_sentinel_strings_are_pinned():
     assert contract.NO_PROVIDER_KEYS_MESSAGE == "No AI provider API keys are configured"
 
 
-def test_sentinel_matches_every_consumer_side_literal():
-    """7 modules hard-code the sentinel; the contract constant must equal all of them."""
-    from src.workers.ai import auto_resolver, categorizer, deduplicator, ops_summarizer
-    from src.workers.ai import product_extractor
-    from src.workers.tasks import ai_categorize, ai_second_pass
-
-    for module in (
-        auto_resolver, categorizer, deduplicator, ops_summarizer,
-        product_extractor, ai_categorize, ai_second_pass,
-    ):
-        assert module.PROVIDER_EXHAUSTION_MESSAGE == contract.PROVIDER_EXHAUSTION_MESSAGE
-
-
 def test_exception_identity_across_all_import_paths():
     """The classes reachable via legacy paths must BE the contract classes (isinstance safety)."""
     from llm_gateway.engine.model_pool_facade import (
@@ -99,10 +86,3 @@ def test_credential_id_format_is_pinned():
     assert _credential_id("groq", "sk-test-1") == expected
     # account_id=None and account_id="" must hash identically
     assert _credential_id("groq", "sk-test-1", None) == _credential_id("groq", "sk-test-1", "")
-
-
-def test_host_redis_is_the_app_proxy_object():
-    from src.core import redis as core_redis
-    from llm_gateway import _host
-
-    assert _host.redis_client is core_redis.redis_client
