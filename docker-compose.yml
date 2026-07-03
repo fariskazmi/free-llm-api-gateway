@@ -1,0 +1,173 @@
+# Standalone free-llm-api-gateway stack — the gateway on its OWN Postgres + Redis.
+#
+# This is the Phase-G EXIT artifact: the gateway boots fully independently of any
+# consuming app (e.g. motorcyclegearpicker), migrates its own database on boot,
+# and serves the OpenAI-compatible surface that any stock `openai` client can call
+# with only a base_url + minted-key swap.
+#
+#   # 1. Provide provider keys + a strong auth token (never committed):
+#   cp .env.example .env   # then edit .env with real values
+#   # 2. Bring the stack up under its OWN project name so it never collides with a
+#   #    consuming app's compose stack, ports, or volumes:
+#   docker compose -p free-llm-gateway up -d --build
+#   # 3. Wait for readiness (the control plane bootstraps provider inventory from
+#   #    the real keys — this is what flips /readyz warming -> ready):
+#   curl -fsS http://localhost:8200/readyz
+#   # 4. Mint a consumer key and call it like any OpenAI endpoint:
+#   curl -H "X-Gateway-Token: $LLM_GATEWAY_AUTH_TOKEN" -X POST \
+#     http://localhost:8200/admin/consumers -d '{"name":"my-app"}'
+#
+# Dev convenience (host-exposed Postgres on 5433, ENVIRONMENT=development so a dev
+# token is accepted, and a test-image build bundling the suite + `openai` SDK)
+# lives in docker-compose.dev.yml:
+#   docker compose -p free-llm-gateway -f docker-compose.yml -f docker-compose.dev.yml up -d --build
+
+# Shared environment for the request tier (`gateway`) and the control plane
+# (`gateway-control`) — both read the SAME config; only the command differs.
+# DATABASE_URL / REDIS_URL / APP_REDIS_URL are pinned HERE (they override anything
+# a provider-keys .env might carry) so the gateway can only ever talk to ITS OWN
+# infra below, never a consuming app's Postgres/Redis.
+x-gateway-env: &gateway-env
+  ENVIRONMENT: ${ENVIRONMENT:-production}
+  # GW's OWN Postgres (the `postgres` service). Async driver for both the app and
+  # alembic; built from the same POSTGRES_* the postgres service initializes with
+  # so the URL and the server credentials can never drift.
+  DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-gateway}:${POSTGRES_PASSWORD:-gateway}@postgres:5432/${POSTGRES_DB:-llm_gateway}
+  DATABASE_URL_SYNC: postgresql://${POSTGRES_USER:-gateway}:${POSTGRES_PASSWORD:-gateway}@postgres:5432/${POSTGRES_DB:-llm_gateway}
+  # GW's OWN Redis (passwordless on the internal network). redis_client derives
+  # from APP_REDIS_URL; point BOTH at redis-llm so the gateway never sends AUTH.
+  REDIS_URL: redis://redis-llm:6379/0
+  APP_REDIS_URL: redis://redis-llm:6379/0
+  # Distributed admission across replicas via redis-llm (the standalone default).
+  AI_ADMISSION_MODE: shared
+  # Shared secret guarding /v1/generate + the /admin surface (consumer minting).
+  # REQUIRED in a non-development ENVIRONMENT; an empty/placeholder token fails
+  # closed there (see service/auth.py). Supply it via the shell env or .env.
+  LLM_GATEWAY_AUTH_TOKEN: ${LLM_GATEWAY_AUTH_TOKEN:-}
+  # Optional bearer gating GET /metrics (access is open when unset).
+  METRICS_TOKEN: ${METRICS_TOKEN:-}
+
+services:
+  # ── GW's own Postgres (durable provider/metric/consumer + runtime state) ──
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-gateway}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-gateway}
+      POSTGRES_DB: ${POSTGRES_DB:-llm_gateway}
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --locale=C.UTF-8"
+    volumes:
+      - gw_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-gateway} -d ${POSTGRES_DB:-llm_gateway}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    # Internal only in the base stack (no host port) so it can never collide with
+    # a consuming app's Postgres on 5432. docker-compose.dev.yml exposes host 5433.
+
+  # ── GW's own Redis (admission buckets/leases/breaker + control-plane lock) ──
+  redis-llm:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # AOF on + noeviction so a cache flush can never wipe a held admission lease /
+    # breaker / the control-plane leader lock and trigger a re-probe herd that
+    # gets the free keys banned.
+    command: >
+      redis-server
+      --appendonly yes
+      --appendfsync everysec
+      --maxmemory-policy noeviction
+      --loglevel warning
+    volumes:
+      - gw_redis_llm_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    # Internal only (no host port); passwordless on the compose network.
+
+  # ── Request tier (stateless; scale N with --scale gateway=N) ──
+  # The entrypoint applies `alembic upgrade head` against GW's Postgres on boot
+  # (RUN_MIGRATIONS defaults true) BEFORE exec'ing uvicorn, so a healthy gateway
+  # implies the schema is migrated.
+  gateway:
+    build:
+      context: .
+      target: runtime
+    restart: unless-stopped
+    command: ["uvicorn", "llm_gateway.service.app:app", "--host", "0.0.0.0", "--port", "8100"]
+    environment: *gateway-env
+    # Provider keys (GEMINI_API_KEY, GROQ_API_KEY, …) + ARTIFICIAL_ANALYSIS_API_KEY
+    # + any AI_*/admission overrides. NEVER committed; see .env.example. Marked
+    # optional so `docker compose config` validates with no local .env present.
+    env_file:
+      - path: .env
+        required: false
+    ports:
+      - "8200:8100"   # host 8200 -> container 8100 (the app's internal port)
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis-llm:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8100/healthz', timeout=5).read()",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+
+  # ── Control plane (scale 1 — leader-elected via redis-llm) ──
+  # Bootstraps the provider inventory from the real provider keys (refresh +
+  # bounded certification), which is what drives /readyz warming -> ready. Depends
+  # on the gateway being healthy so migrations are already applied before it
+  # touches the DB; it therefore skips its own migration run.
+  gateway-control:
+    build:
+      context: .
+      target: runtime
+    restart: unless-stopped
+    command: ["python", "-m", "llm_gateway.control_plane"]
+    environment:
+      <<: *gateway-env
+      RUN_MIGRATIONS: "false"
+    env_file:
+      - path: .env
+        required: false
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis-llm:
+        condition: service_healthy
+      gateway:
+        condition: service_healthy
+    healthcheck:
+      # python:3.12-slim ships no pgrep/procps, so a pgrep-based check reports a
+      # false "unhealthy" even while the process is running fine. Use the
+      # interpreter that IS guaranteed present and scan /proc cmdlines instead
+      # (control_plane runs as PID 1 via entrypoint's `exec`; scanning every pid
+      # keeps it robust if that ever changes).
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import glob,sys; sys.exit(0 if any(b'control_plane' in open(p,'rb').read() for p in glob.glob('/proc/[0-9]*/cmdline')) else 1)",
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
+volumes:
+  gw_pg_data:
+  gw_redis_llm_data:

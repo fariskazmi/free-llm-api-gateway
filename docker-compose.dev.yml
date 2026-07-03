@@ -1,0 +1,28 @@
+# Dev override for the standalone gateway stack. Layer it ON TOP of the base:
+#
+#   docker compose -p free-llm-gateway -f docker-compose.yml -f docker-compose.dev.yml up -d --build
+#
+# It changes three things relative to the production-shaped base stack:
+#   * ENVIRONMENT=development — a missing/placeholder LLM_GATEWAY_AUTH_TOKEN is
+#     accepted (local convenience) instead of failing closed with 500.
+#   * host-exposed Postgres on 5433 (NOT 5432) for psql/inspection — still never
+#     collides with a consuming app's Postgres.
+#   * builds the `test` image target, which bundles the test suite + dev deps
+#     (including the `openai` SDK), so you can run pytest / an in-container smoke
+#     against the same package the runtime image ships.
+services:
+  postgres:
+    ports:
+      - "5433:5432"
+
+  gateway:
+    build:
+      target: test
+    environment:
+      ENVIRONMENT: development
+
+  gateway-control:
+    build:
+      target: test
+    environment:
+      ENVIRONMENT: development
