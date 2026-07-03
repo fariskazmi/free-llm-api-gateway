@@ -266,12 +266,28 @@ STRUCTURED_OUTPUT_MODEL_PREFIXES = (
     "gemini-2.0",
 )
 
+# Reuse-surface conformance boundary: `service.openai_compat._map_model` rejects
+# any `model` that is not a literal key here with a deterministic 400 (v1's HTTP
+# surface is strict). The OLD in-process engine was tolerant of ANY profile
+# string via `ROUTING_PROFILE_DEFAULTS.get(routing_profile, {})` (silently fell
+# back to `{}` -> `{"text"}` required / no preference), so a profile could be
+# invented consumer-side with no gateway-side change. That tolerance is gone on
+# the v1 HTTP path: every routing_profile a consumer passes MUST be added here.
+# `tests/service/test_openai_compat.py::test_all_mgp_routing_profiles_accepted`
+# pins the full set motorcyclegearpicker's workers use as a conformance guard.
 ROUTING_PROFILE_DEFAULTS: dict[str, dict[str, set[str]]] = {
     "smart_search": {
         "required": {"json_prompt"},
         "preferred": {"json_schema", "json_object"},
     },
     "product_enrichment": {
+        "required": {"json_prompt"},
+        "preferred": {"json_object", "json_prompt"},
+    },
+    "data_extraction": {
+        # Structured-extraction task (e.g. motorcyclegearpicker's
+        # fit_signal_miner mining fit signals out of product text) -- same shape
+        # as product_enrichment: both are structured-output extraction over JSON.
         "required": {"json_prompt"},
         "preferred": {"json_object", "json_prompt"},
     },

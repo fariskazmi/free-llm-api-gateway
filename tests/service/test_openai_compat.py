@@ -326,6 +326,46 @@ async def test_model_unknown_returns_400_pinning_unsupported(monkeypatch):
     assert "pinning" in detail and "gpt-4o" in resp.json()["detail"]
 
 
+# Conformance set: every `routing_profile="..."` string mgp's workers pass today.
+# Enumerated from the mgp repo root via:
+#   grep -rhoE 'routing_profile="[a-z_]+"' backend/src/ | sort -u
+# Mirrors mgp's usage as of the final cross-repo review (2026-07-03) -- re-run
+# that grep against mgp before trusting this as exhaustive after mgp adds a new
+# AI worker / routing profile.
+_MGP_USED_ROUTING_PROFILES = (
+    "admin_summary",
+    "data_extraction",
+    "narrative_quality",
+    "product_enrichment",
+    "smart_search",
+)
+
+
+async def test_all_mgp_routing_profiles_accepted(monkeypatch):
+    """Every mgp-used routing_profile must map through without a 400.
+
+    Regression guard: the OLD in-process engine tolerated ANY profile string via
+    ``ROUTING_PROFILE_DEFAULTS.get(routing_profile, {})``. The v1 HTTP surface's
+    ``_map_model`` is strict instead: it 400s on anything that is not a literal
+    key in ``ROUTING_PROFILE_DEFAULTS`` (see ``_map_model`` above). That silently
+    broke ``data_extraction`` (mgp's ``fit_signal_miner``) until it was added to
+    ``ROUTING_PROFILE_DEFAULTS``. This test pins the full mgp conformance set so
+    the next new mgp profile fails loudly HERE instead of 400ing in production.
+    """
+    _pass_auth(monkeypatch)
+
+    for profile in _MGP_USED_ROUTING_PROFILES:
+        captured = _stub_generation(monkeypatch, result="ok")
+        async with _client() as client:
+            resp = await client.post(
+                "/v1/chat/completions",
+                headers=_AUTH_HEADERS,
+                json={"messages": [{"role": "user", "content": "hi"}], "model": profile},
+            )
+        assert resp.status_code == 200, f"{profile!r}: {resp.status_code} {resp.text}"
+        assert captured["routing_profile"] == profile
+
+
 # ── Unsupported capabilities ─────────────────────────────────────────────────────
 
 
