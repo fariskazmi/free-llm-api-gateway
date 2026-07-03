@@ -1,0 +1,24 @@
+{
+  "status": 200,
+  "body": {
+    "id": "chatcmpl-golden",
+    "object": "chat.completion",
+    "model": "golden-model",
+    "choices": [
+      {
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": "```json\n{\"category_slug\": \"helmets\", \"confidence\": 0.93}\n```"
+        },
+        "finish_reason": "stop"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 24,
+      "completion_tokens": 16,
+      "total_tokens": 40
+    },
+    "x_transcript_note": "json_prompt mode: schema is folded into the prompt (no response_format); provider wraps JSON in a markdown fence; engine strips it via the fenced-code-block branch. Envelope: OpenAI chat.completions (choices[0].message.content), parsed by _openrouter_choice_text."
+  }
+}

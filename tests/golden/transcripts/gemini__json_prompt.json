@@ -1,0 +1,7 @@
+{
+  "status": 200,
+  "body": {
+    "text": "```json\n{\"category_slug\": \"helmets\", \"confidence\": 0.93}\n```",
+    "x_transcript_note": "json_prompt mode: schema is folded into the prompt (no response_format); provider wraps JSON in a markdown fence; engine strips it via the fenced-code-block branch. Transport: google-genai SDK (response.text). parsed is forced None so all modes exercise the engine text-extraction/validate ladder rather than the SDK native decode."
+  }
+}

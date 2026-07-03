@@ -1,0 +1,12 @@
+{
+  "status": 200,
+  "body": {
+    "success": true,
+    "errors": [],
+    "messages": [],
+    "result": {
+      "response": "{\"category_slug\": \"helmets\", \"confidence\": 0.93}"
+    },
+    "x_transcript_note": "json_schema mode: request carries response_format=json_schema; provider returns a clean balanced-root JSON object; engine parses via balanced_root_payload + model_validate_json. Envelope: Cloudflare Workers-AI ({success, result.response}); engine reads result['response'] before falling back to _openrouter_choice_text."
+  }
+}

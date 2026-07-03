@@ -1,0 +1,14 @@
+{
+  "status": 200,
+  "body": {
+    "model": "llama3.3",
+    "created_at": "2026-07-01T00:00:00Z",
+    "message": {
+      "role": "assistant",
+      "content": "{\"category_slug\": \"helmets\", \"confidence\": 0.93}"
+    },
+    "done": true,
+    "done_reason": "stop",
+    "x_transcript_note": "json_schema mode: request carries response_format=json_schema; provider returns a clean balanced-root JSON object; engine parses via balanced_root_payload + model_validate_json. Envelope: Ollama Cloud /chat (message.content); parsed by ollama_cloud_message_text."
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "status": 200,
+  "body": {
+    "model": "llama3.3",
+    "created_at": "2026-07-01T00:00:00Z",
+    "message": {
+      "role": "assistant",
+      "content": "```json\n{\"category_slug\": \"helmets\", \"confidence\": 0.93}\n```"
+    },
+    "done": true,
+    "done_reason": "stop",
+    "x_transcript_note": "json_prompt mode: schema is folded into the prompt (no response_format); provider wraps JSON in a markdown fence; engine strips it via the fenced-code-block branch. Envelope: Ollama Cloud /chat (message.content); parsed by ollama_cloud_message_text."
+  }
+}

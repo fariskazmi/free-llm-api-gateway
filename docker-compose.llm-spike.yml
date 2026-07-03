@@ -1,0 +1,129 @@
+# LLM Gateway admission spike — Gate G1 (report §8.1).
+#
+# Isolated stack: its own project (`-p llm-spike`) + network, no host ports
+# except fake-provider mapped to 19900 for debugging, so it never collides with
+# the running dev stack. Three replicas share ONE Redis and hammer ONE fake
+# provider through the distributed admission controller; run_spike.sh SIGKILLs
+# replica-2 mid-soak and asserts: zero provider 429s, max observed sliding-window
+# RPM <= 8, and zero leaked lease permits.
+#
+#   docker compose -p llm-spike -f docker-compose.llm-spike.yml up --build -d
+#
+# The backend image is built once (fake-provider) and reused by the replicas.
+
+x-replica-env: &replica-env
+  ENVIRONMENT: development
+  RUN_MIGRATIONS: "false"
+  AI_ADMISSION_MODE: shared
+  REDIS_URL: redis://redis-spike:6379/0
+  APP_REDIS_URL: redis://redis-spike:6379/0
+  REDIS_PASSWORD: ""
+  DURABLE_STATE_ENABLED: "false"
+  AI_MODEL_REGISTRY_ENABLED: "false"
+  # Only groq is keyed; every other provider stays keyless => no candidates.
+  # Defaults target the fake provider (G1 + fail-closed drill). run_spike.sh
+  # REAL_GROQ=1 (Gate G2) overrides the SPIKE_* vars below to point at the live
+  # Groq endpoint. The real key is injected via the SPIKE_GROQ_API_KEY
+  # substitution at `compose up` time and is NEVER written into this file.
+  GROQ_API_KEY: ${SPIKE_GROQ_API_KEY:-spike-key-1}
+  GROQ_BASE_URL: ${SPIKE_GROQ_BASE_URL:-http://fake-provider:9900/openai/v1}
+  SPIKE_MODEL_ID: ${SPIKE_MODEL_ID:-llama-3.3-70b-versatile}
+  SPIKE_MAX_OUTPUT_TOKENS: ${SPIKE_MAX_OUTPUT_TOKENS:-}
+  # 80% headroom below the fake's 10/200 published ceiling; safety factor 1.0
+  # because the published numbers here are already the conservative target.
+  AI_PROVIDER_RATE_LIMITS: ${SPIKE_RATE_LIMITS:-groq=8/160}
+  AI_RATE_LIMIT_SAFETY_FACTOR: "${SPIKE_SAFETY:-1.0}"
+  SOAK_SECONDS: ${SOAK_SECONDS:-300}
+  RATE_RPS: ${RATE_RPS:-1}
+
+x-replica-base: &replica-base
+  image: llm-spike-backend:latest
+  restart: "no"
+  entrypoint: ["python"]
+  command: ["scripts/llm_spike/replica_load.py"]
+  volumes:
+    - ./scripts:/app/scripts:ro
+  networks:
+    - spikenet
+  depends_on:
+    redis-spike:
+      condition: service_healthy
+    fake-provider:
+      condition: service_healthy
+
+services:
+  redis-spike:
+    image: redis:7-alpine@sha256:8b81dd37ff027bec4e516d41acfbe9fe2460070dc6d4a4570a2ac5b9d59df065
+    restart: "no"
+    command: >
+      redis-server
+      --appendonly yes
+      --maxmemory-policy noeviction
+      --loglevel warning
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+    networks:
+      - spikenet
+
+  fake-provider:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: llm-spike-backend:latest
+    restart: "no"
+    entrypoint: ["python"]
+    command: ["scripts/llm_spike/fake_provider.py"]
+    environment:
+      # G1 defaults 10/200 (80% headroom below the distributed 8/160 target).
+      # The fail-closed drill overrides FAKE_RPM to a realistic free-tier ceiling
+      # (>= the per-replica fallback clamp x N replicas) so it tests whether the
+      # uncoordinated fallback stays under a real provider limit, not an
+      # artificially strict one.
+      FAKE_RPM: ${FAKE_RPM:-10}
+      FAKE_RPD: ${FAKE_RPD:-200}
+      FAKE_RETRY_AFTER: "5"
+      FAKE_LATENCY_MS: ${FAKE_LATENCY_MS:-2000}
+      FAKE_PROVIDER_PORT: "9900"
+    ports:
+      - "19900:9900"
+    volumes:
+      - ./scripts:/app/scripts:ro
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9900/healthz', timeout=3).read()",
+        ]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+      start_period: 5s
+    networks:
+      - spikenet
+
+  replica-1:
+    <<: *replica-base
+    environment:
+      <<: *replica-env
+      REPLICA_ID: replica-1
+
+  replica-2:
+    <<: *replica-base
+    environment:
+      <<: *replica-env
+      REPLICA_ID: replica-2
+
+  replica-3:
+    <<: *replica-base
+    environment:
+      <<: *replica-env
+      REPLICA_ID: replica-3
+
+networks:
+  spikenet:
+    driver: bridge

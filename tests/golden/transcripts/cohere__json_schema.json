@@ -1,0 +1,22 @@
+{
+  "status": 200,
+  "body": {
+    "id": "cohere-golden",
+    "message": {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "{\"category_slug\": \"helmets\", \"confidence\": 0.93}"
+        }
+      ]
+    },
+    "usage": {
+      "tokens": {
+        "input_tokens": 24,
+        "output_tokens": 16
+      }
+    },
+    "x_transcript_note": "json_schema mode: request carries response_format=json_schema; provider returns a clean balanced-root JSON object; engine parses via balanced_root_payload + model_validate_json. Envelope: Cohere v2 chat (message.content[] text parts); engine joins type=='text' parts."
+  }
+}

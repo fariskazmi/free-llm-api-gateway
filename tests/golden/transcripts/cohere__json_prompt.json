@@ -1,0 +1,22 @@
+{
+  "status": 200,
+  "body": {
+    "id": "cohere-golden",
+    "message": {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "```json\n{\"category_slug\": \"helmets\", \"confidence\": 0.93}\n```"
+        }
+      ]
+    },
+    "usage": {
+      "tokens": {
+        "input_tokens": 24,
+        "output_tokens": 16
+      }
+    },
+    "x_transcript_note": "json_prompt mode: schema is folded into the prompt (no response_format); provider wraps JSON in a markdown fence; engine strips it via the fenced-code-block branch. Envelope: Cohere v2 chat (message.content[] text parts); engine joins type=='text' parts."
+  }
+}
